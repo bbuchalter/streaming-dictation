@@ -40,9 +40,9 @@ jobs:
           path: ${{ runner.temp }}/debian-image.json
           if-no-files-found: error
           retention-days: 14
-      - name: Summarize approval instructions
+      - name: Summarize the verified candidate
         if: steps.candidate.outputs.ready == 'true'
         run: |
           image=$(jq -r .image_id "$RUNNER_TEMP/debian-image.json")
           fixes=$(jq '.fixes | length' "$RUNNER_TEMP/debian-image.json")
-          echo "Verified image **$image** with **$fixes** Debian fixes. Review the audit logs, then run **Deploy Modal backend** on main with candidate run ID **$GITHUB_RUN_ID** to approve it." >> "$GITHUB_STEP_SUMMARY"
+          echo "Verified image **$image** with **$fixes** Debian fixes. **Deploy Modal backend** will check and deploy this candidate after the audit succeeds." >> "$GITHUB_STEP_SUMMARY"

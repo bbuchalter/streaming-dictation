@@ -117,14 +117,18 @@ the audit builds a fresh candidate from the pinned base, verifies the fixed
 versions, checks for new OSV findings, and runs the authentication and streaming
 tests inside the candidate. The run logs report any remaining findings.
 
-Between talks, review the successful **Production image security** run and use
-its run ID as `candidate_run_id` when starting **Deploy Modal backend** on
-`main`. This dispatch approves the patch. It deploys the verified Modal image
-by ID, checks `/auth`, and audits the live image again. The candidate expires
-after 14 days. Rerun the audit if `main` advances or the production image
-changes before approval. Regular deployments reuse the promoted image while
-the base image, build recipe, and application dependencies stay the same.
-Run the image audit again after changes to those inputs.
+A successful audit of the current `main` commit automatically triggers
+**Deploy Modal backend** when a verified candidate is available. The deploy
+workflow checks that production still matches the audited baseline, deploys
+the candidate by image ID, checks `/auth`, and audits the live image again.
+An audit with no candidate skips deployment. If `main` or the production
+image changes before deployment, a new audit is needed. To retry an existing
+candidate, dispatch the deploy workflow on `main` with the audit's run ID as
+`candidate_run_id` before the artifact expires after 14 days.
+
+Regular deployments reuse the promoted image while the base image, build
+recipe, and application dependencies stay the same. Run the image audit again
+after changes to those inputs.
 
 ## Cost
 

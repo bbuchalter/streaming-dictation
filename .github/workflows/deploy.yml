@@ -14,10 +14,14 @@ on:
       - .github/workflows/deploy.yml
       - .github/workflows/image-security.yml
       - modal_app.py
+  workflow_run:
+    workflows: [Production image security]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       candidate_run_id:
-        description: 'Verified Production image security run ID to approve (optional)'
+        description: 'Verified Production image security run ID for a manual retry (optional)'
         type: string
         required: false
 
@@ -43,8 +47,40 @@ jobs:
       - run: python .github/scripts/test_debian_patch.py
         env:
           PYTHONPATH: ${{ github.workspace }}
+  find-candidate:
+    if: >-
+      github.event_name == 'workflow_run' && vars.MODAL_AUTOMATION_ENABLED == 'true' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_sha == github.sha &&
+      (github.event.workflow_run.event == 'schedule' || github.event.workflow_run.event == 'workflow_dispatch')
+    permissions:
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_id: ${{ steps.artifact.outputs.run_id }}
+    steps:
+      - name: Check the completed audit for a candidate artifact
+        id: artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUDIT_RUN: ${{ github.event.workflow_run.id }}
+          AUDIT_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          artifacts=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$AUDIT_RUN/artifacts")
+          if jq -e --arg name "debian-image-$AUDIT_ATTEMPT" \
+            'any(.artifacts[]; .name == $name and .expired == false)' <<< "$artifacts" > /dev/null; then
+            echo "run_id=$AUDIT_RUN" >> "$GITHUB_OUTPUT"
+          else
+            echo 'The audit completed without a deployable candidate.'
+          fi
   deploy:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.MODAL_AUTOMATION_ENABLED == 'true'
+    needs: find-candidate
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && vars.MODAL_AUTOMATION_ENABLED == 'true' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+       (needs.find-candidate.result == 'success' && needs.find-candidate.outputs.run_id != ''))
     permissions:
       actions: read
       contents: read
@@ -54,6 +90,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: streaming-dictation-production
+    env:
+      CANDIDATE_RUN: ${{ needs.find-candidate.outputs.run_id || inputs.candidate_run_id }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -63,16 +101,16 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install -r .github/modal/requirements.txt
-      - name: Fetch the approved candidate from a successful audit of this commit
-        if: inputs.candidate_run_id != ''
+      - name: Fetch the verified candidate from a successful audit of this commit
+        if: env.CANDIDATE_RUN != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          CANDIDATE_RUN: ${{ inputs.candidate_run_id }}
         run: |
           [[ "$CANDIDATE_RUN" =~ ^[0-9]+$ ]]
           audit=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN")
-          jq -e --arg commit "$(git rev-parse HEAD)" '
+          jq -e --arg commit "$(git rev-parse HEAD)" --arg repo "$GITHUB_REPOSITORY" '
             .path == ".github/workflows/image-security.yml" and .head_branch == "main"
+            and .head_repository.full_name == $repo
             and .head_sha == $commit and .status == "completed" and .conclusion == "success"
             and (.event == "schedule" or .event == "workflow_dispatch")
           ' <<< "$audit" > /dev/null || {
@@ -82,13 +120,12 @@ jobs:
           attempt=$(jq -r '.run_attempt' <<< "$audit")
           gh run download "$CANDIDATE_RUN" --repo "$GITHUB_REPOSITORY" \
             --name "debian-image-$attempt" --dir "$RUNNER_TEMP/debian-candidate"
-      - name: Select image and verify any approved candidate
+      - name: Select image and verify any candidate
         id: image
         env:
           PYTHONPATH: ${{ github.workspace }}
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
           MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
-          CANDIDATE_RUN: ${{ inputs.candidate_run_id }}
         run: |
           args=()
           if test -n "$CANDIDATE_RUN"; then
@@ -108,7 +145,7 @@ jobs:
             https://bbuchalter--streaming-dictation-streamingdictation-web.modal.run/auth)
           test "$status" = 401
       - name: Audit the promoted production image
-        if: inputs.candidate_run_id != ''
+        if: env.CANDIDATE_RUN != ''
         env:
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
           MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
