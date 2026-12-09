@@ -30,20 +30,25 @@ PYTHON_BASE_IMAGE = (
     "b701198cb708b68d9413ca67d6311bd97c9389a2c5fe4da0511fc652642366cd"
 )
 
-image = (
-    modal.Image.from_registry(PYTHON_BASE_IMAGE)
-    .run_commands(
-        "apt-get update"
-        " && DEBIAN_FRONTEND=noninteractive apt-get -y dist-upgrade"
-        " && rm -rf /var/lib/apt/lists/*"
+def build_image():
+    return (
+        modal.Image.from_registry(PYTHON_BASE_IMAGE)
+        .run_commands(
+            "apt-get update"
+            " && DEBIAN_FRONTEND=noninteractive apt-get -y dist-upgrade"
+            " && rm -rf /var/lib/apt/lists/*"
+        )
+        .pip_install_from_requirements("requirements.txt")
+        .run_commands(
+            "python -m pip check"
+            " && python -m pip uninstall -y setuptools uv wheel pip"
+            " && rm -rf /root/.cache/pip"
+        )
     )
-    .pip_install_from_requirements("requirements.txt")
-    .run_commands(
-        "python -m pip check"
-        " && python -m pip uninstall -y setuptools uv wheel pip"
-        " && rm -rf /root/.cache/pip"
-    )
-)
+
+
+image_id = os.environ.get("DICTATION_IMAGE_ID")
+image = modal.Image.from_id(image_id) if image_id else build_image()
 
 
 class RateLimit:

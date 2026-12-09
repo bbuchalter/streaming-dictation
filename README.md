@@ -46,6 +46,9 @@ Browser (Opus audio) ──WebSocket──> Modal (CPU proxy)
 ### Local development
 
 ```bash
+# Install the same Modal SDK used by GitHub Actions
+python -m pip install -r .github/modal/requirements.txt
+
 # Run the Modal endpoint with hot reload
 DICTATION_ALLOW_LOCALHOST=1 python -m modal serve modal_app.py
 
@@ -92,6 +95,11 @@ with mocked providers. Automatic merge is limited to a verified Dependabot PR
 that changes one pin within its current major version and fixes an OSV match.
 Other updates require review.
 
+Dependabot also opens weekly version update PRs for the Modal SDK pin in
+`.github/modal/requirements.txt`. Those PRs check that the SDK installs and the
+CLI starts on Python 3.11. Review and merge them to trigger a backend deployment
+when production automation is enabled. The image audit uses the same SDK pin.
+
 The production deployment and weekly image audit use the
 `streaming-dictation-production` GitHub environment, restricted to `main`.
 Configure its `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` for a deployment
@@ -100,6 +108,23 @@ repository variable `MODAL_AUTOMATION_ENABLED` to `true` and run **Deploy Modal
 backend** manually to verify the connection. The scheduled audit inventories the
 deployed Debian and Python packages in an isolated sandbox, checks OSV, and flags
 when the interpreter is behind on patch releases.
+
+### Debian image updates
+
+The production image audit checks installed source package versions against the
+Debian Security Tracker. When Debian publishes a fix in the current release,
+the audit builds a fresh candidate from the pinned base, verifies the fixed
+versions, checks for new OSV findings, and runs the authentication and streaming
+tests inside the candidate. The run logs report any remaining findings.
+
+Between talks, review the successful **Production image security** run and use
+its run ID as `candidate_run_id` when starting **Deploy Modal backend** on
+`main`. This dispatch approves the patch. It deploys the verified Modal image
+by ID, checks `/auth`, and audits the live image again. The candidate expires
+after 14 days. Rerun the audit if `main` advances or the production image
+changes before approval. Regular deployments reuse the promoted image while
+the base image, build recipe, and application dependencies stay the same.
+Run the image audit again after changes to those inputs.
 
 ## Cost
 

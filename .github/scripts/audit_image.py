@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 import urllib.request
+from dataclasses import dataclass
 
 import modal
 
@@ -25,6 +26,7 @@ os_info = dict(
 assert os_info["ID"] == "debian", "Unsupported base image distribution"
 print(json.dumps({
     "debian": os_info["VERSION_ID"].strip('"'),
+    "codename": os_info["VERSION_CODENAME"].strip('"'),
     "python": platform.python_version(),
     "python_packages": [
         {"name": package.metadata["Name"], "version": package.version}
@@ -47,11 +49,10 @@ def deployed_image_id():
     return info["image_info"]["image_id"]
 
 
-def inventory(image_id):
-    print(f"Auditing deployed image {image_id}", flush=True)
+def run_in_image(image_id, script, *args):
     app = modal.App.lookup("streaming-dictation", environment_name="main")
     sandbox = modal.Sandbox.create(
-        "python", "-c", INVENTORY, app=app, image=modal.Image.from_id(image_id),
+        "python", "-c", script, *args, app=app, image=modal.Image.from_id(image_id),
         block_network=True, timeout=120,
     )
     try:
@@ -59,7 +60,7 @@ def inventory(image_id):
         sandbox.wait()
         if sandbox.returncode != 0:
             raise RuntimeError(sandbox.stderr.read())
-        return json.loads(output)
+        return output
     finally:
         sandbox.terminate()
 
@@ -68,11 +69,17 @@ def query(ecosystem, name, version):
     return {"package": {"ecosystem": ecosystem, "name": name}, "version": version}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", help="Audit a candidate Modal image ID before deployment")
-    args = parser.parse_args()
-    data = inventory(args.image or deployed_image_id())
+@dataclass
+class Audit:
+    codename: str
+    packages: set
+    findings: set
+    python_current: bool
+
+
+def audit(image_id):
+    print(f"Auditing image {image_id}", flush=True)
+    data = json.loads(run_in_image(image_id, INVENTORY))
     debian = f"Debian:{data['debian']}"
     packages = set()
     for line in data["deb"]:
@@ -102,7 +109,20 @@ def main():
     ]
     latest = max(available)
     print(f"CPython {data['python']}, latest in this series {'.'.join(map(str, latest))}")
-    if findings or python < latest:
+    return Audit(
+        data["codename"], packages,
+        {(item["package"]["ecosystem"], item["package"]["name"], issue["id"])
+         for item, issues in findings for issue in issues},
+        python >= latest,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--image", help="Audit a candidate Modal image ID before deployment")
+    args = parser.parse_args()
+    report = audit(args.image or deployed_image_id())
+    if report.findings or not report.python_current:
         raise SystemExit("Deployed image needs security review")
 
 

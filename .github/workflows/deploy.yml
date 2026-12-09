@@ -3,21 +3,56 @@ name: Deploy Modal backend
 on:
   push:
     branches: [main]
-    paths: [modal_app.py, requirements.txt]
+    paths: [modal_app.py, requirements.txt, .github/modal/requirements.txt]
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/modal/requirements.txt
+      - .github/scripts/audit_image.py
+      - .github/scripts/debian_patch.py
+      - .github/scripts/test_debian_patch.py
+      - .github/workflows/deploy.yml
+      - .github/workflows/image-security.yml
+      - modal_app.py
   workflow_dispatch:
+    inputs:
+      candidate_run_id:
+        description: 'Verified Production image security run ID to approve (optional)'
+        type: string
+        required: false
 
 permissions:
   contents: read
 
-concurrency:
-  group: streaming-dictation-production
-  cancel-in-progress: false
-
 jobs:
-  deploy:
-    if: vars.MODAL_AUTOMATION_ENABLED == 'true'
+  verify-tooling:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: |
+          python -m pip install -r .github/modal/requirements.txt
+          python -m pip check
+          python -m modal --version
+      - run: python .github/scripts/test_debian_patch.py
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.MODAL_AUTOMATION_ENABLED == 'true'
+    permissions:
+      actions: read
+      contents: read
+    concurrency:
+      group: streaming-dictation-production
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: streaming-dictation-production
     steps:
       - uses: actions/checkout@v6
@@ -27,14 +62,54 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
-      - run: python -m pip install modal==1.6.4
+      - run: python -m pip install -r .github/modal/requirements.txt
+      - name: Fetch the approved candidate from a successful audit of this commit
+        if: inputs.candidate_run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run_id }}
+        run: |
+          [[ "$CANDIDATE_RUN" =~ ^[0-9]+$ ]]
+          audit=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN")
+          jq -e --arg commit "$(git rev-parse HEAD)" '
+            .path == ".github/workflows/image-security.yml" and .head_branch == "main"
+            and .head_sha == $commit and .status == "completed" and .conclusion == "success"
+            and (.event == "schedule" or .event == "workflow_dispatch")
+          ' <<< "$audit" > /dev/null || {
+            echo 'Choose a successful production image audit for the current main commit.' >&2
+            exit 1
+          }
+          attempt=$(jq -r '.run_attempt' <<< "$audit")
+          gh run download "$CANDIDATE_RUN" --repo "$GITHUB_REPOSITORY" \
+            --name "debian-image-$attempt" --dir "$RUNNER_TEMP/debian-candidate"
+      - name: Select image and verify any approved candidate
+        id: image
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run_id }}
+        run: |
+          args=()
+          if test -n "$CANDIDATE_RUN"; then
+            args+=("$RUNNER_TEMP/debian-candidate/debian-image.json")
+          fi
+          python .github/scripts/debian_patch.py select "${args[@]}"
       - name: Deploy
         env:
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
           MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
-        run: modal deploy --env main --tag "$(git rev-parse HEAD)" modal_app.py
+          DICTATION_IMAGE_ID: ${{ steps.image.outputs.image_id }}
+          MODAL_DEPLOY_TAG: ${{ steps.image.outputs.tag }}
+        run: modal deploy --env main --tag "$MODAL_DEPLOY_TAG" modal_app.py
       - name: Verify that production requires authentication
         run: |
           status=$(curl --silent --show-error --max-time 90 --output /dev/null --write-out '%{http_code}' \
             https://bbuchalter--streaming-dictation-streamingdictation-web.modal.run/auth)
           test "$status" = 401
+      - name: Audit the promoted production image
+        if: inputs.candidate_run_id != ''
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: python .github/scripts/debian_patch.py verify-deployed "$RUNNER_TEMP/debian-candidate/debian-image.json"

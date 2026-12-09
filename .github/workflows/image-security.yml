@@ -10,9 +10,9 @@ permissions:
 
 jobs:
   audit:
-    if: vars.MODAL_AUTOMATION_ENABLED == 'true'
+    if: github.ref == 'refs/heads/main' && vars.MODAL_AUTOMATION_ENABLED == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 35
     environment: streaming-dictation-production
     steps:
       - uses: actions/checkout@v6
@@ -21,9 +21,28 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
-      - run: python -m pip install modal==1.6.4
-      - name: Scan deployed image
+      - run: python -m pip install -r .github/modal/requirements.txt
+      - name: Audit production and verify a candidate when Debian fixes are available
+        id: candidate
         env:
+          PYTHONPATH: ${{ github.workspace }}
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
           MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
-        run: python .github/scripts/audit_image.py
+        run: |
+          python .github/scripts/debian_patch.py prepare "$RUNNER_TEMP/debian-image.json"
+          if test -f "$RUNNER_TEMP/debian-image.json"; then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: steps.candidate.outputs.ready == 'true'
+        with:
+          name: debian-image-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/debian-image.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Summarize approval instructions
+        if: steps.candidate.outputs.ready == 'true'
+        run: |
+          image=$(jq -r .image_id "$RUNNER_TEMP/debian-image.json")
+          fixes=$(jq '.fixes | length' "$RUNNER_TEMP/debian-image.json")
+          echo "Verified image **$image** with **$fixes** Debian fixes. Review the audit logs, then run **Deploy Modal backend** on main with candidate run ID **$GITHUB_RUN_ID** to approve it." >> "$GITHUB_STEP_SUMMARY"
